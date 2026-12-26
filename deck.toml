@@ -1,0 +1,21 @@
+[package]
+name = "@skiffyard/pdftools"
+version = "0.1.0"
+description = "Reading and changing existing PDFs through qpdf and poppler: info, check, select, merge, split, rotate, encrypt, decrypt, linearize, text, render"
+license = "LGPL-3.0-only"
+authors = ["mplx <mplx@jennifer-lang.dev>"]
+# The deck runs the `qpdf`, `pdftotext` and `pdftoppm` programs on this
+# machine, so it needs `exec`. No `net`, no `sql`. It writes input bytes,
+# password and argument files and the programs' output to a private
+# temporary directory through the `fs` library, which is not a capability.
+capabilities = ["exec"]
+keywords = ["pdf", "qpdf", "poppler", "merge", "split", "encrypt", "pdftotext", "pdftoppm"]
+
+[package.urls]
+deck = "https://raw.githubusercontent.com/skiffyard/deck-pdftools/main/deck.toml"
+homepage = "https://github.com/skiffyard/deck-pdftools"
+manual = "https://skiffyard.github.io/deck-pdftools/"
+
+# Only the default binary: `jennifer-tiny` has no `exec` capability.
+[engines]
+jennifer = ">=0.31.0"
