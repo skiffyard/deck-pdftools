@@ -477,35 +477,13 @@ func metadataOf(v as json.Value) {
  * @throws {Error} kind "limit" for JSON past the decoder's caps
  */
 func infoOf(s as string) {
-    def v as json.Value;
-    try {
-        $v = json.decode($s);
-    } catch (e) {
-        if ($e.kind != "json") {
-            throw $e;
-        }
-        malformed("qpdf", "--json is not JSON: " + cleaned($e.message, 200));
-    }
-    need($v, "", "map");
-    need($v, "/version", "int");
-    if (json.asInt($v, "/version") != JSON_VERSION) {
-        badJson(
-            "/version",
-            "JSON version " + convert.toString(json.asInt($v, "/version")) +
-                ", not " + convert.toString(JSON_VERSION));
-    }
-    need($v, "/qpdf", "list");
-    if (json.length($v, "/qpdf") != 2) {
-        badJson("/qpdf", "a list of " + convert.toString(json.length($v, "/qpdf")) + ", not 2");
-    }
+    def v as json.Value init jsonOf($s);
     need($v, "/qpdf/0/jsonversion", "int");
     if (json.asInt($v, "/qpdf/0/jsonversion") != JSON_VERSION) {
         badJson("/qpdf/0/jsonversion", "not " + convert.toString(JSON_VERSION));
     }
     need($v, "/qpdf/0/pdfversion", "string");
     need($v, "/qpdf/0/maxobjectid", "int");
-    need($v, "/qpdf/1", "map");
-    need($v, "/pages", "list");
     def pages as list of Page init [];
     for (def i in 0..json.length($v, "/pages")) {
         $pages[] = pageOf($v, $i);
@@ -528,6 +506,41 @@ func infoOf(s as string) {
         metadata: metadataOf($v),
         warnings: []
     };
+}
+
+/**
+ * qpdf's JSON output, decoded, with the nodes `pageOf` starts from.
+ *
+ * @param s {string} the output
+ * @return {json.Value} the document
+ * @throws {PdftoolsError} kind "pdftools" (reason "data") if it is not JSON version 2
+ * @throws {Error} kind "limit" past the decoder's caps
+ */
+func jsonOf(s as string) {
+    def v as json.Value;
+    try {
+        $v = json.decode($s);
+    } catch (e) {
+        if ($e.kind != "json") {
+            throw $e;
+        }
+        malformed("qpdf", "--json is not JSON: " + cleaned($e.message, 200));
+    }
+    need($v, "", "map");
+    need($v, "/version", "int");
+    if (json.asInt($v, "/version") != JSON_VERSION) {
+        badJson(
+            "/version",
+            "JSON version " + convert.toString(json.asInt($v, "/version")) +
+                ", not " + convert.toString(JSON_VERSION));
+    }
+    need($v, "/qpdf", "list");
+    if (json.length($v, "/qpdf") != 2) {
+        badJson("/qpdf", "a list of " + convert.toString(json.length($v, "/qpdf")) + ", not 2");
+    }
+    need($v, "/qpdf/1", "map");
+    need($v, "/pages", "list");
+    return $v;
 }
 
 /**
@@ -577,9 +590,10 @@ func withoutRecovered(b as bytes, marker as string) {
  *   io.printf("%d pages, PDF %s\n", len($i.pages), $i.pdfVersion);
  */
 export func info(p as Pdftools, input as Input) as Info {
+    def started as time.Time init time.now();
     checkInput($input);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     def args as list of string init passwordArgs($j, $input);
     $args[] = "--json=" + convert.toString(JSON_VERSION);
@@ -589,10 +603,10 @@ export func info(p as Pdftools, input as Input) as Info {
     $args[] = staged($j, $input);
     def r as Ran init execute($ready, $j, "qpdf", $ready.qpdf, $args);
     $r.secrets = secretsOf([$input.password]);
-    def warnings as list of string init qpdfDone($r);
+    def warnings as Tally init qpdfDone($r);
     def out as Info init infoOf(
         utf8(withoutRecovered($r.stdout, RECOVERED_JSON), "qpdf", "JSON output"));
-    $out.warnings = $warnings;
+    $out.warnings = told($warnings, "warnings");
     return $out;
 }
 
@@ -615,18 +629,20 @@ func checkOf(r as Ran) {
         warnings: [],
         errors: []
     };
-    def said as list of string init [];
+    def warnings as list of string init [];
+    def errors as list of string init [];
+    def printedLines as list of string init [];
     def printed as bytes init withoutRecovered($r.stdout, RECOVERED_LINE);
     for (def line in lines(utf8($printed, "qpdf", "--check output"))) {
         if (not strings.startsWith($line, "User password = ")) {
-            $said[] = $line;
+            $printedLines[] = $line;
         }
     }
     def clean as bool init false;
     def checking as bool init false;
     def linearity as bool init false;
     def cipher as bool init false;
-    for (def line in $said) {
+    for (def line in $printedLines) {
         if (strings.startsWith($line, "checking ")) {
             $checking = true;
         } elseif (strings.startsWith($line, "PDF Version: ")) {
@@ -644,30 +660,21 @@ func checkOf(r as Ran) {
         } elseif (strings.startsWith($line, CHECK_CLEAN)) {
             $clean = true;
         } elseif (strings.startsWith($line, "WARNING: ")) {
-            if (names($line, $r.secrets)) {
-                $out.warnings[] = WITHHELD;
-            } else {
-                $out.warnings[] = cleaned(strings.trimPrefix($line, "WARNING: "), 1000);
-            }
+            $warnings[] = $line;
         }
     }
     for (def line in lines($r.stderr)) {
         if (strings.startsWith($line, SUCCEEDED_WITH_WARNINGS)) {
             continue;
         }
-        def kept as string init WITHHELD;
         if (strings.startsWith($line, "WARNING: ")) {
-            if (not names($line, $r.secrets)) {
-                $kept = cleaned(strings.trimPrefix($line, "WARNING: "), 1000);
-            }
-            $out.warnings[] = $kept;
+            $warnings[] = $line;
         } else {
-            if (not names($line, $r.secrets)) {
-                $kept = cleaned(strings.trimPrefix($line, "qpdf: "), 1000);
-            }
-            $out.errors[] = $kept;
+            $errors[] = strings.trimPrefix($line, "qpdf: ");
         }
     }
+    $out.warnings = told(tallied($warnings, $r), "warnings");
+    $out.errors = told(tallied($errors, $r), "errors");
     if ($r.exitCode == 0) {
         if (not ($checking and $cipher and $linearity and $clean) or $out.pdfVersion == "") {
             malformed(
@@ -706,9 +713,10 @@ func checkOf(r as Ran) {
  *   }
  */
 export func check(p as Pdftools, input as Input) as Check {
+    def started as time.Time init time.now();
     checkInput($input);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     def args as list of string init passwordArgs($j, $input);
     $args = lists.concat($args, ["--check", staged($j, $input)]);
@@ -719,7 +727,7 @@ export func check(p as Pdftools, input as Input) as Check {
     }
     if ($r.exitCode == 2) {
         for (def line in lines($r.stderr)) {
-            if (strings.endsWith($line, ": invalid password")) {
+            if (passwordRefused($line)) {
                 qpdfFailed($r);
             }
         }

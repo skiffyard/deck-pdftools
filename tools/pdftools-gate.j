@@ -8,7 +8,7 @@
  * inside a gate image (tools/gate). The test PDFs come from
  * tools/record/samples.j (the core pdf module). Prints one line per check
  * and exits 1 on the first failure. With a qpdf the deck refuses (major 10)
- * it checks the refusal and runs the poppler checks alone.
+ * it checks the refusal and runs the text checks alone.
  *
  * Usage: jennifer run tools/pdftools-gate.j <qpdf-major> <poppler-major>
  */
@@ -81,12 +81,12 @@ func pageCount(settings as pdftools.Pdftools, pdf as pdftools.Input) {
 }
 
 /**
- * The poppler checks, which need no qpdf for inputs without a password.
+ * The text checks, which need no qpdf for inputs without a password.
  *
  * @param settings {pdftools.Pdftools} the settings, with the poppler version
  * @param samplePath {string} the sample PDF
  */
-func popplerChecks(settings as pdftools.Pdftools, samplePath as string) {
+func textChecks(settings as pdftools.Pdftools, samplePath as string) {
     def all as string init pdftools.text($settings, pdftools.inputFile($samplePath));
     check(strings.contains($all, "Grüße aus Innsbruck"), "text, UTF-8");
     def pages as list of string init pdftools.textPages($settings, pdftools.inputFile($samplePath));
@@ -112,6 +112,15 @@ func popplerChecks(settings as pdftools.Pdftools, samplePath as string) {
     } catch (e) {
         refused($e, "pages", "text of pages past the end");
     }
+}
+
+/**
+ * The render checks; qpdf reads the page sizes.
+ *
+ * @param settings {pdftools.Pdftools} the settings, with both versions
+ * @param samplePath {string} the sample PDF
+ */
+func renderChecks(settings as pdftools.Pdftools, samplePath as string) {
     def r as pdftools.RenderOptions init pdftools.RenderOptions{};
     $r.dpi = 72;
     def pngs as list of pdftools.Rendered init pdftools.render(
@@ -136,6 +145,21 @@ func popplerChecks(settings as pdftools.Pdftools, samplePath as string) {
         failed("render 7-9 ran");
     } catch (e) {
         refused($e, "pages", "render of pages past the end");
+    }
+    $r = pdftools.RenderOptions{dpi: 72, first: 2, last: 99};
+    check(
+        len(pdftools.render($settings, pdftools.inputFile($samplePath), $r)) == 2,
+        "render pages 2-99 of 3");
+    def source as string init encoding.decode("iso-8859-1", fs.readBytes($samplePath));
+    # a box of the same length, so that the cross-reference table still holds
+    def wide as bytes init encoding.encode(
+        "iso-8859-1",
+        strings.replace($source, "[0 0 612 792]", "[0 0 99999 9]"));
+    try {
+        pdftools.render($settings, pdftools.inputBytes($wide));
+        failed("pages past MAX_PIXELS were drawn");
+    } catch (e) {
+        check($e.kind == "limit", "render past MAX_PIXELS: " + $e.message);
     }
 }
 
@@ -162,7 +186,13 @@ if (os.ARGS[1] == "10") {
     def p as pdftools.Pdftools init pdftools.Pdftools{};
     $p.popplerVersion = pdftools.popplerVersion($p);
     check(strings.startsWith($p.popplerVersion, os.ARGS[2] + "."), "poppler " + $p.popplerVersion);
-    popplerChecks($p, $sample);
+    textChecks($p, $sample);
+    try {
+        pdftools.render($p, pdftools.inputFile($sample));
+        failed("render ran with qpdf 10");
+    } catch (e) {
+        refused($e, "version", "render needs a supported qpdf");
+    }
     io.printf("pdftools gate: poppler %s passed, qpdf refused\n", $p.popplerVersion);
     exit 0;
 }
@@ -328,7 +358,8 @@ check(
     "check a truncated file: " + convert.toString(len($cut.errors)) + " errors, " +
         convert.toString(len($cut.warnings)) + " warnings");
 
-popplerChecks($p, $sample);
+textChecks($p, $sample);
+renderChecks($p, $sample);
 
 # a shim in front of the real programs logs every argument list, as `ps`
 # would show it; no password may be among them

@@ -217,6 +217,7 @@ func testSplitRangesRunsOncePerRange() {
     testing.assertEqual(len(calls($d)), 2);
     testing.assertEqual(calls($d)[1][3..7], ["--pages", ".", "3-z", "--"]);
     testing.assertEqual(secrets($d), [["pw 1"], ["pw 1"]]);
+    testing.assertEqual(calls($d)[0][1], calls($d)[1][1]);
     assertOffTheCommandLine($d, ["pw 1"]);
     for (def bad in [[], ["1", "0"]]) {
         try {
@@ -224,6 +225,75 @@ func testSplitRangesRunsOncePerRange() {
             missed("ranges");
         } catch (e) {
             assertPdftools($e, "input");
+        }
+    }
+}
+
+func testSplitRangesWritesABytesInputOnce() {
+    def d as string init qpdfDir();
+    defer fs.removeAll($d);
+    def input as Input init inputBytes(record(SAMPLE_PDF));
+    splitRanges(fake($d), $input, ["1", "2", "3"]);
+    def seen as list of list of string init calls($d);
+    testing.assertEqual(len($seen), 3);
+    for (def call in $seen) {
+        testing.assertTrue(strings.endsWith($call[1], "/in/0.pdf"));
+        testing.assertEqual($call[1], $seen[0][1]);
+    }
+}
+
+func testWarningsAreCappedAndCounted() {
+    def d as string init qpdfDir();
+    defer fs.removeAll($d);
+    def many as string init "";
+    for (def i in 0..MAX_WARNINGS + 5) {
+        $many = $many + "WARNING: w" + convert.toString($i) + "\n";
+    }
+    def end as string init "qpdf: operation succeeded with warnings\n";
+    answer($d, "qpdf.run", "", $many + $end, 3);
+    def got as list of string init linearize(fake($d), sample($d)).warnings;
+    testing.assertEqual(len($got), MAX_WARNINGS + 1);
+    testing.assertEqual($got[MAX_WARNINGS - 1], "w999");
+    testing.assertEqual($got[MAX_WARNINGS], "5 more warnings");
+    $got = splitRanges(fake($d), sample($d), ["1", "2"]).warnings;
+    testing.assertEqual(len($got), MAX_WARNINGS + 1);
+    testing.assertEqual($got[MAX_WARNINGS], "1010 more warnings");
+    answer($d, "qpdf.run", "", strings.replicate($many, 500) + $end, 3);
+    $got = linearize(fake($d), sample($d)).warnings;
+    testing.assertEqual(len($got), MAX_WARNINGS + 1);
+    testing.assertTrue(regex.matches("^at least [0-9]+ more warnings$", $got[MAX_WARNINGS]));
+    def errors as string init strings.replace($many, "WARNING: ", "qpdf: ");
+    answer($d, "qpdf.check", "", $errors + $many, 2);
+    def c as Check init check(fake($d), sample($d));
+    testing.assertEqual(len($c.errors), MAX_WARNINGS + 1);
+    testing.assertEqual($c.errors[MAX_WARNINGS], "5 more errors");
+    testing.assertEqual($c.warnings[MAX_WARNINGS], "5 more warnings");
+}
+
+func testReasonsAreReadFromTheirOwnLines() {
+    def d as string init qpdfDir();
+    defer fs.removeAll($d);
+    for (def said in [
+        "qpdf: /tmp/numeric range.pdf: unable to find trailer dictionary",
+        "WARNING: /tmp/in numeric range 1.pdf: file is damaged",
+        "WARNING: /tmp/a.pdf: invalid password"
+    ]) {
+        answer($d, "qpdf.run", "", $said + "\n", 2);
+        try {
+            select(fake($d), sample($d), "1");
+            missed($said);
+        } catch (e) {
+            assertPdftools($e, "exit");
+        }
+    }
+    # `--rotate` names no file
+    for (def said in ["error at * in numeric range *1-9", "error in numeric range 1-9"]) {
+        answer($d, "qpdf.run", "", "qpdf: " + $said + ": number 9 out of range\n", 2);
+        try {
+            rotate(fake($d), sample($d), 90, "1-9");
+            missed($said);
+        } catch (e) {
+            assertPdftools($e, "pages");
         }
     }
 }

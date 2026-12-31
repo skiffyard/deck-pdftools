@@ -16,8 +16,8 @@
  *
  * The key is `<name>.version` for `--version` or `-v`, `<name>.json` for
  * `--json=...`, `<name>.check` for `--check`, `<name>.decrypt` for
- * `--decrypt`, else `<name>.run`. For key K it sleeps `K.sleep` seconds
- * when that file exists (with a child `sleep` whose pid goes to
+ * `--decrypt`, `<name>.npages` for `--show-npages`, else `<name>.run`. For
+ * key K it sleeps `K.sleep` seconds when that file exists (with a child `sleep` whose pid goes to
  * `child.pid`). With `K.stubborn` it starts a child `sleep 30` that ignores
  * SIGTERM, its pid in `child.pid`, and waits for it when the file says
  * `wait`, or goes on and leaves it running when it says `exit`. It
@@ -41,6 +41,7 @@ for a in "$@"; do
         --json=*) key="$name.json" ;;
         --check) key="$name.check" ;;
         --decrypt) key="$name.decrypt" ;;
+        --show-npages) key="$name.npages" ;;
     esac
     secret=""
     case "$a" in

@@ -39,7 +39,7 @@ argument:
 | `data` | the PDF returned as bytes, empty for a file |
 | `path` | the file written, `""` for bytes |
 | `size` | the PDF's size in bytes |
-| `warnings` | what qpdf warned about, without its `WARNING: ` prefix |
+| `warnings` | what qpdf warned about, without its `WARNING: ` prefix; the first `MAX_WARNINGS`, then `N more warnings` |
 
 qpdf exits 3 when it succeeded with warnings, typically after repairing a
 damaged file. The deck returns that result with `warnings` filled in,

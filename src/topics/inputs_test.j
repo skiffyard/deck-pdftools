@@ -96,7 +96,7 @@ func testPageRangesAreStrict() {
 }
 
 func testSecretFilesAreOwnerOnly() {
-    def j as Job init job();
+    def j as Job init job(time.now());
     defer fs.removeAll($j.dir);
     def file as string init secretFile($j, "pw\n");
     testing.assertEqual(fs.stat($file).mode & 0o777, 0o600);
@@ -113,7 +113,7 @@ func testRelativePathsAreMadeAbsolute() {
 }
 
 func testBytesAreStagedInTheScratchDirectory() {
-    def j as Job init job();
+    def j as Job init job(time.now());
     defer fs.removeAll($j.dir);
     def a as string init staged($j, inputBytes(record(SAMPLE_PDF)));
     def b as string init staged($j, inputBytes(record(ONE_PDF)));
@@ -125,7 +125,7 @@ func testBytesAreStagedInTheScratchDirectory() {
 func testDeliveredWritesOrReturns() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
-    def j as Job init job();
+    def j as Job init job(time.now());
     defer fs.removeAll($j.dir);
     fs.writeBytes($j.dir + "/out/result.pdf", record(SAMPLE_PDF));
     def r as Result init delivered($j.dir + "/out/result.pdf", Target{}, ["w"]);
@@ -176,6 +176,31 @@ func testPlaceCopiesAcrossFileSystems() {
     }
 }
 
+func testPlaceClosesWhatItOpenedWhenTheCopyFails() {
+    if (not fs.isDir("/proc/self/fd")) {
+        return;
+    }
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    # a directory is neither renamed over a file nor read
+    fs.mkdir($d + "/dir");
+    fs.writeString($d + "/b.pdf", "old");
+    def before as int init len(fs.list("/proc/self/fd"));
+    for (def i in 0..5) {
+        try {
+            place($d + "/dir", $d + "/b.pdf");
+            missed("a directory");
+        } catch (e) {
+            testing.assertEqual($e.kind, "runtime");
+        }
+    }
+    testing.assertEqual(len(fs.list("/proc/self/fd")), $before);
+    testing.assertEqual(fs.readString($d + "/b.pdf"), "old");
+    for (def name in fs.list($d)) {
+        testing.assertFalse(strings.startsWith($name, ".pdftools-"));
+    }
+}
+
 func testThePdfHeaderIsSearchedInTheBytes() {
     testing.assertTrue(pdfHeader(encoding.encode("utf-8", "junk%PDF-1.7")));
     # bytes 02 55 04 44 62 d0 are "0255044462d0" in hex: %PDF- across byte borders
@@ -201,7 +226,7 @@ func testAnUnreadableInputIsReasonInput() {
 func testAResultThatCannotBePlacedIsReasonOutput() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
-    def j as Job init job();
+    def j as Job init job(time.now());
     defer fs.removeAll($j.dir);
     fs.writeBytes($j.dir + "/out/result.pdf", record(SAMPLE_PDF));
     fs.mkdir($d + "/ro");

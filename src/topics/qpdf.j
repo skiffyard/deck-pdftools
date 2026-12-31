@@ -15,6 +15,14 @@ def const WITHHELD as string init "(a line naming a password, withheld)";
 # what qpdf ends its error output with after warnings (exit code 3)
 def const SUCCEEDED_WITH_WARNINGS as string init "qpdf: operation succeeded with warnings";
 
+/** The most warnings a call returns, and errors `check` does; one more entry counts the rest. */
+export def const MAX_WARNINGS as int init 1000;
+
+# what `split --pages` and `--rotate` say of a page the document does not have,
+# after `qpdf: `
+def const RANGE_ERROR as string init
+    '^qpdf: (parsing numeric range for |error (at \* )?in numeric range )';
+
 # the most pages `split` puts in one piece, and the most ranges `splitRanges` takes
 def const MAX_EVERY as int init 1000000;
 def const MAX_RANGES as int init 1000;
@@ -75,7 +83,7 @@ export def struct Piece {
  * What a split produced.
  *
  * @field pieces {list of Piece} the pieces, in page order
- * @field warnings {list of string} what qpdf warned about, as `Result.warnings`
+ * @field warnings {list of string} what qpdf warned about in all runs, as `Result.warnings`
  */
 export def struct Split {
     pieces as list of Piece,
@@ -172,26 +180,99 @@ func encryptWords(e as Encryption) {
 # --- running qpdf --------------------------------------------------------------
 
 /**
+ * Warnings or errors read from qpdf's output.
+ *
+ * @field kept {list of string} the first `MAX_WARNINGS`
+ * @field more {int} how many followed
+ * @field cut {bool} whether some of the output was not read, so `more` is the least
+ */
+def struct Tally {
+    kept as list of string init [],
+    more as int init 0,
+    cut as bool init false
+};
+
+/**
  * qpdf's warnings in its error output: every line but the closing
  * `operation succeeded with warnings`, without a `WARNING: ` or `qpdf: `
  * prefix; a line naming a password the run carried is withheld.
  *
  * @param r {Ran} what the run left
- * @return {list of string} the warnings
+ * @return {Tally} the warnings
  */
 func warningsOf(r as Ran) {
-    def out as list of string init [];
+    def found as list of string init [];
     for (def line in lines($r.stderr)) {
-        if (strings.startsWith($line, SUCCEEDED_WITH_WARNINGS)) {
-            continue;
+        if (not strings.startsWith($line, SUCCEEDED_WITH_WARNINGS)) {
+            $found[] = strings.trimPrefix($line, "qpdf: ");
         }
-        if (names($line, $r.secrets)) {
-            $out[] = WITHHELD;
-            continue;
+    }
+    return tallied($found, $r);
+}
+
+/**
+ * Lines of a run's output as a tally, the first `MAX_WARNINGS` kept.
+ *
+ * @param found {list of string} the lines
+ * @param r {Ran} the run
+ * @return {Tally} the tally
+ */
+func tallied(found as list of string, r as Ran) {
+    def out as Tally init Tally{cut: $r.cut};
+    for (def line in $found[..math.min(len($found), MAX_WARNINGS)]) {
+        $out.kept[] = said($line, $r.secrets);
+    }
+    $out.more = len($found) - len($out.kept);
+    return $out;
+}
+
+/**
+ * A line of qpdf's output for a result: without its `WARNING: ` prefix, at
+ * most 1000 characters; a line naming a password is withheld.
+ *
+ * @param line {string} the line
+ * @param secrets {list of string} the passwords the run carried
+ * @return {string} the text
+ */
+func said(line as string, secrets as list of string) {
+    if (names($line, $secrets)) {
+        return WITHHELD;
+    }
+    return cleaned(strings.trimPrefix($line, "WARNING: "), 1000);
+}
+
+/**
+ * The warnings of two runs of one call, the first `MAX_WARNINGS` kept.
+ *
+ * @param a {Tally} the first run's
+ * @param b {Tally} the second run's
+ * @return {Tally} both
+ */
+func joined(a as Tally, b as Tally) {
+    def room as int init math.min(MAX_WARNINGS - len($a.kept), len($b.kept));
+    return Tally{
+        kept: lists.concat($a.kept, $b.kept[..$room]),
+        more: $a.more + $b.more + len($b.kept) - $room,
+        cut: $a.cut or $b.cut
+    };
+}
+
+/**
+ * The entries of a tally as a result returns them: those kept, then, when
+ * there were more, one that counts them.
+ *
+ * @param t {Tally} the tally
+ * @param what {string} what they are: `warnings` or `errors`
+ * @return {list of string} the entries, at most `MAX_WARNINGS` + 1
+ */
+func told(t as Tally, what as string) {
+    def out as list of string init $t.kept;
+    if ($t.more > 0) {
+        def count as string init convert.toString($t.more) + " more " + $what;
+        if ($t.cut) {
+            $count = "at least " + $count;
         }
-        def w as string init strings.trimPrefix($line, "qpdf: ");
-        $w = strings.trimPrefix($w, "WARNING: ");
-        $out[] = cleaned($w, 1000);
+        $out[] = $count;
     }
     return $out;
 }
@@ -247,6 +328,17 @@ func reasonLine(err as string) {
 }
 
 /**
+ * Whether a line of qpdf's error output says that the password is wrong or
+ * missing: `qpdf: FILE: invalid password`.
+ *
+ * @param line {string} the line
+ * @return {bool} whether it does
+ */
+func passwordRefused(line as string) {
+    return strings.startsWith($line, "qpdf: ") and strings.endsWith($line, ": invalid password");
+}
+
+/**
  * Throw the error of a qpdf run that failed: reason `"password"` when qpdf
  * says the password is wrong or missing, `"pages"` for a page range the
  * document does not have, else `"exit"`. The message ends with the line
@@ -259,9 +351,9 @@ func reasonLine(err as string) {
 func qpdfFailed(r as Ran) {
     def reason as string init "exit";
     for (def line in lines($r.stderr)) {
-        if (strings.endsWith($line, ": invalid password")) {
+        if (passwordRefused($line)) {
             $reason = "password";
-        } elseif (strings.contains($line, "numeric range")) {
+        } elseif (regex.matches(RANGE_ERROR, $line)) {
             $reason = "pages";
         }
     }
@@ -288,18 +380,31 @@ func qpdfFailed(r as Ran) {
  * all the same) or 3 (it succeeded with warnings). Any other exit throws.
  *
  * @param r {Ran} what the run left
- * @return {list of string} the warnings; never empty after exit 3
+ * @return {Tally} the warnings; never empty after exit 3
  * @throws {PdftoolsError} kind "pdftools", as `qpdfFailed`, for any other exit code
  */
 func qpdfDone(r as Ran) {
     if ($r.exitCode != 0 and $r.exitCode != 3) {
         qpdfFailed($r);
     }
-    def out as list of string init warningsOf($r);
-    if ($r.exitCode == 3 and len($out) == 0) {
-        $out[] = "qpdf exited 3 (warnings) without saying which";
+    def out as Tally init warningsOf($r);
+    if ($r.exitCode == 3 and len($out.kept) == 0) {
+        $out.kept[] = "qpdf exited 3 (warnings) without saying which";
     }
     return $out;
+}
+
+/**
+ * The qpdf words that open an input: its password file and the file. Bytes
+ * and password are written to the scratch directory, so a call that runs
+ * qpdf several times on one input opens it once.
+ *
+ * @param j {Job} the call
+ * @param input {Input} the input, checked
+ * @return {list of string} the words
+ */
+func opened(j as Job, input as Input) {
+    return lists.concat(passwordArgs($j, $input), [staged($j, $input)]);
 }
 
 /**
@@ -309,31 +414,30 @@ func qpdfDone(r as Ran) {
  *
  * @param p {Pdftools} the settings, with the qpdf version
  * @param j {Job} the call
- * @param input {Input} the input, checked
+ * @param source {list of string} the words that open the input (`opened`)
  * @param words {list of string} the options after the input
  * @param secret {list of string} options that carry passwords, `[]` for none
- * @param hidden {list of string} the passwords among `secret`
+ * @param hidden {list of string} the passwords of the input and among `secret`
  * @param output {string} the output file
- * @return {list of string} qpdf's warnings
+ * @return {Tally} qpdf's warnings
  * @throws {PdftoolsError} kind "pdftools", as `qpdfDone`
  * @throws {Error} kind "timeout" and "limit", as `execute`
  */
 func qpdfOn(
     p as Pdftools,
     j as Job,
-    input as Input,
+    source as list of string,
     words as list of string,
     secret as list of string,
     hidden as list of string,
     output as string) {
-    def args as list of string init lists.concat(passwordArgs($j, $input), [staged($j, $input)]);
-    $args = lists.concat($args, $words);
+    def args as list of string init lists.concat($source, $words);
     if (len($secret) > 0) {
         $args[] = argumentFile($j, $secret);
     }
     $args[] = $output;
     def r as Ran init execute($p, $j, "qpdf", $p.qpdf, $args);
-    $r.secrets = secretsOf(lists.concat([$input.password], $hidden));
+    $r.secrets = secretsOf($hidden);
     return qpdfDone($r);
 }
 
@@ -357,21 +461,22 @@ func transform(
     secret as list of string,
     hidden as list of string,
     t as Target) {
+    def started as time.Time init time.now();
     checkInput($input);
     checkTarget($t);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     def output as string init $j.dir + "/out/result.pdf";
-    def warnings as list of string init qpdfOn(
+    def warnings as Tally init qpdfOn(
         $ready,
         $j,
-        $input,
+        opened($j, $input),
         $words,
         $secret,
-        $hidden,
+        lists.concat([$input.password], $hidden),
         $output);
-    return delivered($output, $t, $warnings);
+    return delivered($output, $t, told($warnings, "warnings"));
 }
 
 /**
@@ -433,6 +538,7 @@ export func select(p as Pdftools, input as Input, pages as string, t? as Target)
  *   ]);
  */
 export func merge(p as Pdftools, parts as list of Part, t? as Target) as Result {
+    def started as time.Time init time.now();
     if (len($parts) == 0 or len($parts) > MAX_PARTS) {
         fail(
             "input",
@@ -449,8 +555,8 @@ export func merge(p as Pdftools, parts as list of Part, t? as Target) as Result 
         }
     }
     checkTarget($t);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     def words as list of string init [];
     for (def i in 0..len($parts)) {
@@ -474,8 +580,8 @@ export func merge(p as Pdftools, parts as list of Part, t? as Target) as Result 
     }
     def r as Ran init execute($ready, $j, "qpdf", $ready.qpdf, $args);
     $r.secrets = secretsOf($passwords);
-    def warnings as list of string init qpdfDone($r);
-    return delivered($output, $t, $warnings);
+    def warnings as Tally init qpdfDone($r);
+    return delivered($output, $t, told($warnings, "warnings"));
 }
 
 /**
@@ -527,6 +633,7 @@ func piecesIn(dir as string) {
  *   }
  */
 export func split(p as Pdftools, input as Input, every as int) as Split {
+    def started as time.Time init time.now();
     if ($every < 1 or $every > MAX_EVERY) {
         fail(
             "input",
@@ -534,17 +641,17 @@ export func split(p as Pdftools, input as Input, every as int) as Split {
                 convert.toString($every));
     }
     checkInput($input);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     fs.mkdir($j.dir + "/out/pieces");
-    def warnings as list of string init qpdfOn(
+    def warnings as Tally init qpdfOn(
         $ready,
         $j,
-        $input,
+        opened($j, $input),
         ["--split-pages=" + convert.toString($every)],
         [],
-        [],
+        [$input.password],
         $j.dir + "/out/pieces/part.pdf");
     def pieces as list of Piece init piecesIn($j.dir + "/out/pieces");
     for (def piece in $pieces) {
@@ -552,7 +659,7 @@ export func split(p as Pdftools, input as Input, every as int) as Split {
             malformed("qpdf", "piece " + $piece.pages + " is not a PDF");
         }
     }
-    return Split{pieces: $pieces, warnings: $warnings};
+    return Split{pieces: $pieces, warnings: told($warnings, "warnings")};
 }
 
 /**
@@ -569,6 +676,7 @@ export func split(p as Pdftools, input as Input, every as int) as Split {
  *   def s as pdftools.Split init pdftools.splitRanges($p, $input, ["1-2", "3-z"]);
  */
 export func splitRanges(p as Pdftools, input as Input, ranges as list of string) as Split {
+    def started as time.Time init time.now();
     if (len($ranges) == 0 or len($ranges) > MAX_RANGES) {
         fail(
             "input",
@@ -579,20 +687,22 @@ export func splitRanges(p as Pdftools, input as Input, ranges as list of string)
         checkPages($r);
     }
     checkInput($input);
-    def ready as Pdftools init withQpdf($p);
-    def j as Job init job();
+    def ready as Pdftools init withQpdf($p, $started);
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     def pieces as list of Piece init [];
-    def warnings as list of string init [];
+    def warnings as Tally init Tally{};
+    def source as list of string init opened($j, $input);
     for (def i in 0..len($ranges)) {
         def output as string init $j.dir + "/out/range-" + convert.toString($i) + ".pdf";
-        $warnings = lists.concat(
+        def words as list of string init ["--pages", ".", $ranges[$i], "--"];
+        $warnings = joined(
             $warnings,
-            qpdfOn($ready, $j, $input, ["--pages", ".", $ranges[$i], "--"], [], [], $output));
+            qpdfOn($ready, $j, $source, $words, [], [$input.password], $output));
         def r as Result init delivered($output, Target{}, []);
         $pieces[] = Piece{pages: $ranges[$i], data: $r.data};
     }
-    return Split{pieces: $pieces, warnings: $warnings};
+    return Split{pieces: $pieces, warnings: told($warnings, "warnings")};
 }
 
 /**

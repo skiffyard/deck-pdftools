@@ -5,6 +5,66 @@
 # pdftools - white-box tests for the poppler topic. Spliced into
 # pdftools_test.j via include.
 
+/**
+ * Answer qpdf's page size questions.
+ *
+ * @param d {string} the fake's directory
+ * @param boxes {list of list of int} the width and height of each page in points, and its
+ *   rotation
+ */
+func sized(d as string, boxes as list of list of int) {
+    def pages as list of string init [];
+    def objects as list of string init [];
+    for (def i in 0..len($boxes)) {
+        def b as list of int init $boxes[$i];
+        def id as string init convert.toString($i + 1) + " 0 R";
+        $pages[] = '{"object": "' + $id + '", "pageposfrom1": ' + convert.toString($i + 1) + '}';
+        $objects[] = '"obj:' + $id + '": {"value": {"/MediaBox": [0, 0, ' +
+            convert.toString($b[0]) + ', ' + convert.toString($b[1]) + '], "/Rotate": ' +
+            convert.toString($b[2]) + '}}';
+    }
+    fs.writeString(
+        $d + "/qpdf.json.out",
+        '{"version": 2, "pages": [' + strings.join($pages, ", ") + '], "qpdf": [{}, {' +
+            strings.join($objects, ", ") + '}]}');
+}
+
+/**
+ * The start of a PNG image of a size.
+ *
+ * @param width {int} the pixels across
+ * @param height {int} the pixels down
+ * @return {bytes} its signature and IHDR chunk
+ */
+func pngOf(width as int, height as int) {
+    def out as bytes init record(RENDER_PNG)[..16];
+    $out = binary.concat($out, binary.fromUint("be", $width, 4));
+    $out = binary.concat($out, binary.fromUint("be", $height, 4));
+    return binary.concat($out, record(RENDER_PNG)[24..]);
+}
+
+/**
+ * The message of a render refused for its pixels, before pdftoppm runs.
+ *
+ * @param d {string} the fake's directory
+ * @param o {RenderOptions} the options
+ * @return {string} the message
+ */
+func tooLarge(d as string, o as RenderOptions) {
+    def message as string init "";
+    try {
+        render(fake($d), sample($d), $o);
+        missed("too many pixels");
+    } catch (e) {
+        testing.assertEqual($e.kind, "limit");
+        $message = $e.message;
+    }
+    for (def call in calls($d)) {
+        testing.assertEqual($call[0], "qpdf");
+    }
+    return $message;
+}
+
 func testTextRunsPdftotext() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
@@ -81,6 +141,20 @@ func testPopplerFailuresHaveTheirReasons() {
     } catch (e) {
         assertPdftools($e, "pages");
     }
+    # a file name or a document's own words are not the reason
+    for (def said in [
+        "Syntax Error: Unknown font 'Incorrect password'",
+        "I/O Error: Couldn't open file 'Wrong page range given: .pdf'"
+    ]) {
+        answer($d, "pdftotext.run", "", $said + "\n", 1);
+        try {
+            text(fake($d), sample($d));
+            missed($said);
+        } catch (e) {
+            assertPdftools($e, "exit");
+        }
+    }
+    sized($d, [[612, 792, 0]]);
     answer($d, "pdftoppm.run", "", recorded(RENDER_RANGE_ERR), 99);
     try {
         render(fake($d), sample($d));
@@ -154,27 +228,94 @@ func testRenderCollectsThePagesInOrder() {
     defer fs.removeAll($d);
     fs.mkdir($d + "/pdftoppm.run.files");
     for (def name in ["page-02.png", "page-10.png", "page-01.png"]) {
-        fs.writeBytes($d + "/pdftoppm.run.files/" + $name, record(RENDER_PNG));
+        fs.writeBytes($d + "/pdftoppm.run.files/" + $name, pngOf(2550, 3300));
     }
+    fs.writeBytes($d + "/pdftoppm.run.files/page-10.png", pngOf(3509, 2480));
+    def boxes as list of list of int init [];
+    for (def i in 0..9) {
+        $boxes[] = [612, 792, 0];
+    }
+    $boxes[] = [595, 842, 90];
+    sized($d, $boxes);
+    answer($d, "qpdf.npages", "10\n", "", 0);
     def o as RenderOptions init RenderOptions{};
     $o.dpi = 300;
     $o.first = 1;
-    $o.last = 10;
+    $o.last = 12;
     $o.gray = true;
     def pages as list of Rendered init render(fake($d), sample($d), $o);
     testing.assertEqual(len($pages), 3);
     testing.assertEqual([$pages[0].page, $pages[1].page, $pages[2].page], [1, 2, 10]);
-    testing.assertEqual($pages[2].png, record(RENDER_PNG));
-    def call as list of string init calls($d)[0];
+    testing.assertEqual($pages[2].png, pngOf(3509, 2480));
+    def seen as list of list of string init calls($d);
+    testing.assertEqual($seen[0], ["qpdf", "--show-npages", $d + "/sample.pdf"]);
     testing.assertEqual(
-        $call[..10],
-        ["pdftoppm", "-png", "-r", "300", "-gray", "-f", "1", "-l", "10", $d + "/sample.pdf"]);
-    testing.assertTrue(strings.endsWith($call[10], "/out/pages/page"));
+        $seen[1],
+        [
+            "qpdf",
+            "--json=2",
+            "--json-key=pages",
+            "--json-key=qpdf",
+            "--empty",
+            "--pages",
+            $d + "/sample.pdf",
+            "1-10",
+            "--"
+        ]);
+    def call as list of string init $seen[2];
+    testing.assertEqual($call[..4], ["pdftoppm", "-png", "-r", "300"]);
+    testing.assertEqual($call[4..8], ["-W", "3511", "-H", "3302"]);
+    testing.assertEqual($call[8..14], ["-gray", "-f", "1", "-l", "12", $d + "/sample.pdf"]);
+    testing.assertTrue(strings.endsWith($call[14], "/out/pages/page"));
+}
+
+func testRenderRefusesPagesOfTooManyPixels() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    sized($d, [[612, 792, 0], [7200, 7200, 0]]);
+    testing.assertTrue(strings.contains(tooLarge($d, RenderOptions{}), "15000 x 15000"));
+    # a long page and a wide one: the bound is the widest by the tallest
+    sized($d, [[14400, 72, 0], [14400, 72, 90]]);
+    tooLarge($d, RenderOptions{});
+    # one side past every bound, the other nothing
+    sized($d, [[9000000000000000000, 0, 0]]);
+    tooLarge($d, RenderOptions{});
+    # A4 fits at the highest resolution
+    sized($d, [[595, 842, 0], [595, 842, 90]]);
+    fs.mkdir($d + "/pdftoppm.run.files");
+    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", pngOf(9917, 14034));
+    testing.assertEqual(len(render(fake($d), sample($d), RenderOptions{dpi: MAX_DPI})), 1);
+}
+
+func testRenderRefusesAnImageOfAnotherSize() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    sized($d, [[612, 792, 0]]);
+    fs.mkdir($d + "/pdftoppm.run.files");
+    # out of memory, pdftoppm exits 0 and leaves one pixel
+    for (def png in [pngOf(1, 1), pngOf(0, 0), pngOf(1277, 1652), pngOf(1275, 1650)[..20]]) {
+        fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", $png);
+        try {
+            render(fake($d), sample($d));
+            missed("another size");
+        } catch (e) {
+            assertPdftools($e, "data");
+        }
+    }
+    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", pngOf(1275, 1650));
+    fs.writeBytes($d + "/pdftoppm.run.files/page-2.png", pngOf(1275, 1650));
+    try {
+        render(fake($d), sample($d));
+        missed("a page the document does not have");
+    } catch (e) {
+        assertPdftools($e, "data");
+    }
 }
 
 func testRenderRefusesFilesThatAreNotPng() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
+    sized($d, [[612, 792, 0]]);
     fs.mkdir($d + "/pdftoppm.run.files");
     fs.writeString($d + "/pdftoppm.run.files/page-1.png", "not a png");
     try {
@@ -196,12 +337,13 @@ func testRenderFilesWritesThePages() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
     fs.mkdir($d + "/pdftoppm.run.files");
-    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", record(RENDER_PNG));
-    fs.writeBytes($d + "/pdftoppm.run.files/page-2.png", record(RENDER_PNG));
+    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", pngOf(1275, 1650));
+    fs.writeBytes($d + "/pdftoppm.run.files/page-2.png", pngOf(1275, 1650));
+    sized($d, [[612, 792, 0], [612, 792, 0]]);
     fs.mkdir($d + "/png");
     def files as list of string init renderFiles(fake($d), sample($d), $d + "/png");
     testing.assertEqual($files, [$d + "/png/page-1.png", $d + "/png/page-2.png"]);
-    testing.assertEqual(fs.readBytes($files[1]), record(RENDER_PNG));
+    testing.assertEqual(fs.readBytes($files[1]), pngOf(1275, 1650));
     try {
         renderFiles(fake($d), sample($d), $d + "/none");
         missed("no directory");
@@ -227,6 +369,7 @@ func testThePopplerVersionIsReadWhenMissing() {
 func testTheCapCountsRenderedPages() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
+    sized($d, [[612, 792, 0]]);
     fs.writeString($d + "/pdftoppm.run.big", "200000");
     def p as Pdftools init fake($d);
     $p.maxOutput = 100000;
@@ -244,7 +387,8 @@ func testRenderFilesWrapsAFailedWrite() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
     fs.mkdir($d + "/pdftoppm.run.files");
-    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", record(RENDER_PNG));
+    fs.writeBytes($d + "/pdftoppm.run.files/page-1.png", pngOf(1275, 1650));
+    sized($d, [[612, 792, 0]]);
     fs.mkdir($d + "/ro");
     fs.chmod($d + "/ro", 0o500);
     defer fs.chmod($d + "/ro", 0o700);

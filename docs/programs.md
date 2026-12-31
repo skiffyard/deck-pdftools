@@ -11,7 +11,7 @@ io.printf("qpdf %s, poppler %s\n", $p.qpdfVersion, $p.popplerVersion);
 
 | Field | Default | Meaning |
 |---|---|---|
-| `qpdf` | `"qpdf"` | a name looked up on `PATH`, or a path holding a `/` |
+| `qpdf` | `"qpdf"` | a name looked up on `PATH`, or a path holding a `/`; relative ones start at the current directory |
 | `pdftotext` | `"pdftotext"` | the same; `""` turns `text` off |
 | `pdftoppm` | `"pdftoppm"` | the same; `""` turns `render` off |
 | `timeoutMs` | 0 | deadline of one call, all its runs; 0 for `DEFAULT_TIMEOUT_MS` (5 min), `math.MAX_INT` for none |
@@ -45,13 +45,14 @@ throws reason `"version"` (turn it off with `pdftotext = ""` and
 
 A call on settings without the version it needs reads it first, so a
 forgotten `detect` costs a run but never skips the check. The qpdf calls
-need `qpdfVersion`, `text` and `render` need `popplerVersion` (and
-`qpdfVersion` only for an input with a password).
+need `qpdfVersion`, `text` needs `popplerVersion` (and `qpdfVersion` only
+for an input with a password), `render` needs both.
 
 ## Deadline and cap
 
 One deadline covers a whole call, every run in it (`splitRanges` runs qpdf
-once per range; `text` of an encrypted input runs qpdf, then pdftotext).
+once per range; `text` of an encrypted input runs qpdf, then pdftotext),
+reading a missing version included.
 One cap covers everything the call's runs write: output files (the pieces
 of `split` and the pages of `render` in their subdirectories too), standard
 output and error output, summed while the program runs. At either, the

@@ -54,16 +54,24 @@ for (def page in pdftools.render($p, pdftools.inputFile("scan.pdf"), $o)) {
 }
 ```
 
+The page size comes from the PDF, and pdftoppm's memory grows with the
+pixels. qpdf reads the media boxes of the pages asked for first, so
+`render` needs qpdf too; when the widest by the tallest of them, at the
+resolution asked for, is more than `MAX_PIXELS` (200 million; an A4 page at
+1200 dpi is 139 million), the call throws kind `"limit"` before pdftoppm
+runs. Pages of very different sizes render better in separate calls.
+
 Every page counts against the call's cap while pdftoppm writes them:
 once they pass it, pdftoppm is stopped and the call throws kind
-`"limit"`. Each file must be a PNG, else reason `"data"`.
+`"limit"`. Each file must be a PNG of the page's size, else reason
+`"data"`.
 
 ## Encrypted input
 
 Poppler takes passwords only on its command line. For an input with a
 password the deck runs qpdf `--decrypt` first (password through
 `--password-file`) and hands poppler the decrypted copy in the scratch
-directory; that needs qpdf. An encrypted input without a password whose
+directory. An encrypted input without a password whose
 user password is not empty is reason `"password"`.
 
 ## OCR with @skiffyard/tesseract

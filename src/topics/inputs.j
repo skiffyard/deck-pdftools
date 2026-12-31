@@ -70,7 +70,7 @@ export def struct Target {
  * @field path {string} the file written, for a `Target` with a path; `""` for bytes
  * @field size {int} the size of the PDF in bytes
  * @field warnings {list of string} what qpdf warned about (exit code 3), without its
- *   `WARNING: ` prefix; empty for a clean run
+ *   `WARNING: ` prefix; empty for a clean run, at most `MAX_WARNINGS` and one that counts the rest
  */
 export def struct Result {
     data as bytes,
@@ -395,6 +395,7 @@ func place(src as string, dest as string) {
     def source as fs.File init fs.open($src, "read");
     defer fs.close($source);
     def dst as fs.File init fs.open($tmp, "write");
+    defer fs.close($dst);
     def done as bool init false;
     while (not $done) {
         def chunk as bytes init fs.readBytes($source, 1048576);
@@ -405,7 +406,6 @@ func place(src as string, dest as string) {
         }
     }
     fs.sync($dst);
-    fs.close($dst);
     fs.chmod($tmp, fs.stat($src).mode & 0o777);
     fs.rename($tmp, $dest);
 }

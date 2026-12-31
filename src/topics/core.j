@@ -28,14 +28,14 @@ export def const QPDF_BELOW_VERSION as string init "13.0.0";
 export def const POPPLER_MIN_VERSION as string init "20.09.0";
 
 # what `qpdf --version` prints on its first line
-def const QPDF_VERSION_LINE as string init '^qpdf version ([0-9]+\.[0-9]+\.[0-9]+)$';
+def const QPDF_VERSION_LINE as string init '^qpdf version ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$';
 
 # what `pdftotext -v` and `pdftoppm -v` print on their first line
 def const POPPLER_VERSION_LINE as string init
-    '^(pdftotext|pdftoppm) version ([0-9]+\.[0-9]+\.[0-9]+)$';
+    '^(pdftotext|pdftoppm) version ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$';
 
 # a version as the settings hold it
-def const VERSION_FORMAT as string init '^[0-9]+\.[0-9]+\.[0-9]+$';
+def const VERSION_FORMAT as string init '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$';
 
 # control characters (C0, DEL, C1)
 def const CONTROL as string init '[\x00-\x1f\x7f-\x9f]';
@@ -47,6 +47,11 @@ def const UNSHOWN as string init '[\x00-\x1f\x7f-\x9f\x{200e}\x{200f}' +
 
 # the most of a stream an error keeps in its `stderr` field
 def const MAX_ERROR_TEXT as int init 4096;
+
+# the most of a run's error output that is read: this much from its start and,
+# past it, the last lines, which say why a run failed
+def const MAX_ERROR_OUTPUT as int init 4194304;
+def const ERROR_OUTPUT_END as int init 65536;
 
 # how long a stopped process gets after SIGTERM before SIGKILL
 def const STOP_GRACE_MS as int init 1000;
@@ -261,6 +266,9 @@ func utf8(b as bytes, program as string, what as string) {
     try {
         return encoding.decode("utf-8", $b);
     } catch (e) {
+        if ($e.kind != "encoding") {
+            throw $e;
+        }
         malformed($program, "the " + $what + " is not UTF-8");
     }
 }
@@ -324,7 +332,8 @@ func checkPdftools(p as Pdftools) {
 }
 
 /**
- * The program to start: a path as given, or a name found on `PATH`.
+ * The program to start, as an absolute path (it runs in the scratch
+ * directory): a path as given, or a name found on `PATH`.
  *
  * @param label {string} the program's role, for the error: `qpdf`, `pdftotext`, `pdftoppm`
  * @param name {string} the program
@@ -338,7 +347,7 @@ func programPath(label as string, name as string) {
     }
     if (strings.contains($name, "/")) {
         if (fs.isFile($name) and (fs.stat($name).mode & 0o111) != 0) {
-            return $name;
+            return absolute($name);
         }
         failWith(
             "start",
@@ -354,7 +363,7 @@ func programPath(label as string, name as string) {
         }
         def candidate as string init $dir + "/" + $name;
         if (fs.isFile($candidate) and (fs.stat($candidate).mode & 0o111) != 0) {
-            return $candidate;
+            return absolute($candidate);
         }
     }
     failWith(
@@ -385,7 +394,9 @@ def struct Job {
  *
  * @field exitCode {int} the exit code
  * @field stdout {bytes} the standard output
- * @field stderr {string} the error output, as text for messages
+ * @field stderr {string} the error output, as text for messages; past `MAX_ERROR_OUTPUT` bytes
+ *   its start and its last lines
+ * @field cut {bool} whether error output was left out of `stderr`
  * @field secrets {list of string} the passwords the run carried (`secretsOf`); its error output
  *   then stays out of every error, and lines naming one out of every result
  */
@@ -393,6 +404,7 @@ def struct Ran {
     exitCode as int,
     stdout as bytes,
     stderr as string,
+    cut as bool init false,
     secrets as list of string init []
 };
 
@@ -400,10 +412,11 @@ def struct Ran {
  * A private scratch directory (mode 0700) for one call, with empty `in`
  * and `out` directories.
  *
+ * @param started {time.Time} when the call started
  * @return {Job} the call; the caller removes `dir`
  * @throws {PdftoolsError} kind "pdftools" (reason "start") if it cannot be made
  */
-func job() {
+func job(started as time.Time) {
     try {
         def d as string init fs.makeTempDir("", "jennifer-pdftools-");
         if ((fs.stat($d).mode & 0o777) != 0o700) {
@@ -411,7 +424,7 @@ func job() {
         }
         fs.mkdir($d + "/in");
         fs.mkdir($d + "/out");
-        return Job{dir: $d, started: time.now()};
+        return Job{dir: $d, started: $started};
     } catch (e) {
         if ($e.kind == "cancelled") {
             throw $e;
@@ -446,7 +459,8 @@ func elapsed(since as time.Time) {
  * @param args {list of string} the arguments after the program
  * @return {Ran} the exit code and both streams
  * @throws {PdftoolsError} kind "pdftools" (reason "start") if the program cannot start
- * @throws {Error} kind "timeout" at the deadline, kind "limit" past the cap
+ * @throws {Error} kind "timeout" at the deadline, kind "limit" past the cap or for too many open
+ *   processes
  */
 func execute(p as Pdftools, j as Job, label as string, program as string, args as list of string) {
     def path as string init programPath($label, $program);
@@ -467,6 +481,9 @@ func execute(p as Pdftools, j as Job, label as string, program as string, args a
                 group: true
             });
     } catch (e) {
+        if ($e.kind != "runtime") {
+            throw $e;
+        }
         failWith(
             "start",
             $label,
@@ -504,8 +521,36 @@ func execute(p as Pdftools, j as Job, label as string, program as string, args a
     return Ran{
         exitCode: $r.exitCode,
         stdout: fs.readBytes($stem + ".stdout"),
-        stderr: errorText(fs.readBytes($stem + ".stderr"))
+        stderr: errorOutput($stem + ".stderr"),
+        cut: fs.stat($stem + ".stderr").size > MAX_ERROR_OUTPUT
     };
+}
+
+/**
+ * The error output of a run as text: all of it, or, past
+ * `MAX_ERROR_OUTPUT` bytes, the whole lines at its start and those in its
+ * last `ERROR_OUTPUT_END` bytes.
+ *
+ * @param file {string} the file it went to
+ * @return {string} the text
+ */
+func errorOutput(file as string) {
+    def size as int init fs.stat($file).size;
+    def f as fs.File init fs.open($file, "read");
+    defer fs.close($f);
+    def head as bytes init fs.readBytes($f, MAX_ERROR_OUTPUT);
+    if ($size <= MAX_ERROR_OUTPUT) {
+        return errorText($head);
+    }
+    fs.seek($f, math.max(MAX_ERROR_OUTPUT, $size - ERROR_OUTPUT_END));
+    def tail as bytes init fs.readBytes($f, ERROR_OUTPUT_END);
+    # cut between lines, so that no character is cut in two
+    def upTo as int init len($head);
+    while ($upTo > 0 and $head[$upTo - 1] != 0x0a) {
+        $upTo = $upTo - 1;
+    }
+    def after as int init binary.indexOf($tail, encoding.encode("utf-8", "\n")) + 1;
+    return errorText($head[..$upTo]) + errorText($tail[$after..]);
 }
 
 /**
@@ -767,6 +812,7 @@ func popplerVersionOf(label as string, s as string) {
  * it left.
  *
  * @param p {Pdftools} the settings, checked
+ * @param started {time.Time} when the call it belongs to started
  * @param label {string} `qpdf`, `pdftotext` or `pdftoppm`
  * @param program {string} the program's field
  * @param args {list of string} the arguments
@@ -774,8 +820,13 @@ func popplerVersionOf(label as string, s as string) {
  * @throws {PdftoolsError} kind "pdftools" (reason "start") if the program cannot start
  * @throws {Error} kind "timeout" and "limit", as `execute`
  */
-func query(p as Pdftools, label as string, program as string, args as list of string) {
-    def j as Job init job();
+func query(
+    p as Pdftools,
+    started as time.Time,
+    label as string,
+    program as string,
+    args as list of string) {
+    def j as Job init job($started);
     defer fs.removeAll($j.dir);
     return execute($p, $j, $label, $program, $args);
 }
@@ -811,8 +862,21 @@ func queryFailed(label as string, r as Ran) {
  *   io.printf("qpdf %s\n", pdftools.qpdfVersion());
  */
 export func qpdfVersion(p? as Pdftools) as string {
+    return qpdfVersionFrom($p, time.now());
+}
+
+/**
+ * `qpdfVersion` as part of a call.
+ *
+ * @param p {Pdftools} the settings
+ * @param started {time.Time} when the call started
+ * @return {string} the version
+ * @throws {PdftoolsError} kind "pdftools", as `qpdfVersion`
+ * @throws {Error} kind "timeout" and "limit", as `qpdfVersion`
+ */
+func qpdfVersionFrom(p as Pdftools, started as time.Time) {
     checkPdftools($p);
-    def r as Ran init query($p, "qpdf", $p.qpdf, ["--version"]);
+    def r as Ran init query($p, $started, "qpdf", $p.qpdf, ["--version"]);
     if ($r.exitCode != 0) {
         queryFailed("qpdf", $r);
     }
@@ -825,14 +889,19 @@ export func qpdfVersion(p? as Pdftools) as string {
  * The version one poppler program reports with `-v`.
  *
  * @param p {Pdftools} the settings, checked
+ * @param started {time.Time} when the call started
  * @param label {string} `pdftotext` or `pdftoppm`
  * @param program {string} the program's field
  * @return {string} the version
  * @throws {PdftoolsError} kind "pdftools": "start", "exit", "data"
  * @throws {Error} kind "timeout" and "limit", as `execute`
  */
-func popplerProgramVersion(p as Pdftools, label as string, program as string) {
-    def r as Ran init query($p, $label, $program, ["-v"]);
+func popplerProgramVersion(
+    p as Pdftools,
+    started as time.Time,
+    label as string,
+    program as string) {
+    def r as Ran init query($p, $started, $label, $program, ["-v"]);
     if ($r.exitCode != 0) {
         queryFailed($label, $r);
     }
@@ -858,16 +927,29 @@ func popplerProgramVersion(p as Pdftools, label as string, program as string) {
  *   io.printf("poppler %s\n", pdftools.popplerVersion());
  */
 export func popplerVersion(p? as Pdftools) as string {
+    return popplerVersionFrom($p, time.now());
+}
+
+/**
+ * `popplerVersion` as part of a call.
+ *
+ * @param p {Pdftools} the settings
+ * @param started {time.Time} when the call started
+ * @return {string} the version
+ * @throws {PdftoolsError} kind "pdftools", as `popplerVersion`
+ * @throws {Error} kind "timeout" and "limit", as `popplerVersion`
+ */
+func popplerVersionFrom(p as Pdftools, started as time.Time) {
     checkPdftools($p);
     if ($p.pdftotext == "" and $p.pdftoppm == "") {
         fail("input", "pdftotext and pdftoppm are both turned off");
     }
     def v as string init "";
     if ($p.pdftotext != "") {
-        $v = popplerProgramVersion($p, "pdftotext", $p.pdftotext);
+        $v = popplerProgramVersion($p, $started, "pdftotext", $p.pdftotext);
     }
     if ($p.pdftoppm != "") {
-        def w as string init popplerProgramVersion($p, "pdftoppm", $p.pdftoppm);
+        def w as string init popplerProgramVersion($p, $started, "pdftoppm", $p.pdftoppm);
         if ($v != "" and $w != $v) {
             malformed("pdftoppm", "pdftoppm is poppler " + $w + ", pdftotext " + $v);
         }
@@ -904,14 +986,15 @@ func absent(e as PdftoolsError) {
  *   io.printf("qpdf %s, poppler %s\n", $p.qpdfVersion, $p.popplerVersion);
  */
 export func detect(p? as Pdftools) as Pdftools {
+    def started as time.Time init time.now();
     def out as Pdftools init $p;
-    $out.qpdfVersion = qpdfVersion($p);
+    $out.qpdfVersion = qpdfVersionFrom($p, $started);
     $out.popplerVersion = "";
     if ($p.pdftotext == "" and $p.pdftoppm == "") {
         return $out;
     }
     try {
-        $out.popplerVersion = popplerVersion($p);
+        $out.popplerVersion = popplerVersionFrom($p, $started);
     } catch (e) {
         if ($e.kind != "pdftools") {
             throw $e;
@@ -928,14 +1011,15 @@ export func detect(p? as Pdftools) as Pdftools {
  * The settings with the qpdf version known, reading it only when missing.
  *
  * @param p {Pdftools} the settings
+ * @param started {time.Time} when the call started
  * @return {Pdftools} the settings to use
  * @throws {PdftoolsError} kind "pdftools", as `qpdfVersion`
  */
-func withQpdf(p as Pdftools) {
+func withQpdf(p as Pdftools, started as time.Time) {
     checkPdftools($p);
     def out as Pdftools init $p;
     if ($p.qpdfVersion == "") {
-        $out.qpdfVersion = qpdfVersion($p);
+        $out.qpdfVersion = qpdfVersionFrom($p, $started);
     } else {
         checkQpdfVersion($p.qpdfVersion);
     }
@@ -947,12 +1031,13 @@ func withQpdf(p as Pdftools) {
  * missing; a poppler program that is needed and turned off is refused.
  *
  * @param p {Pdftools} the settings
+ * @param started {time.Time} when the call started
  * @param label {string} the program needed: `pdftotext` or `pdftoppm`
  * @return {Pdftools} the settings to use
  * @throws {PdftoolsError} kind "pdftools": "start" when it is turned off, as `popplerVersion`
  *   otherwise
  */
-func withPoppler(p as Pdftools, label as string) {
+func withPoppler(p as Pdftools, started as time.Time, label as string) {
     checkPdftools($p);
     if (($label == "pdftotext" and $p.pdftotext == "") or
         ($label == "pdftoppm" and $p.pdftoppm == "")) {
@@ -960,7 +1045,7 @@ func withPoppler(p as Pdftools, label as string) {
     }
     def out as Pdftools init $p;
     if ($p.popplerVersion == "") {
-        $out.popplerVersion = popplerVersion($p);
+        $out.popplerVersion = popplerVersionFrom($p, $started);
     } else {
         checkPopplerVersion($p.popplerVersion);
     }

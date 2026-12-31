@@ -57,7 +57,9 @@ Not in scope:
 - **Reasons from qpdf's own lines.** `invalid password` gives reason
   `"password"`, a `numeric range` error `"pages"`; poppler's `Incorrect
   password` and `Wrong page range given` the same. These are the programs'
-  fixed diagnostics, recorded on each version.
+  fixed diagnostics, recorded on each version, and each is matched where
+  the program prints it in a line: a file name or a document's own text
+  elsewhere in the error output does not choose the reason.
 - **Inputs must look like PDFs.** qpdf reconstructs anything as a damaged
   PDF (a text file gets four warnings and exit 2); the deck requires
   `%PDF-` in the first 1024 bytes, the window readers allow.
@@ -80,7 +82,18 @@ Not in scope:
   background children.
 - **One deadline and one cap per call.** `splitRanges` runs qpdf once per
   range and `text` of an encrypted input runs qpdf and pdftotext; the
-  limits a caller sets are for the call, not for each run.
+  limits a caller sets are for the call, not for each run. The version
+  queries of settings without versions count too.
+- **Page sizes before pixels.** pdftoppm allocates the bitmap from the
+  page box, which the PDF chooses (331 bytes can ask for 100 inches a
+  side), and out of memory it exits 0 with a PNG of one pixel. `render`
+  has qpdf copy the pages asked for into an empty document (`--empty
+  --pages`, JSON output, nothing written): each page then carries its
+  inherited media box and the JSON holds only what these pages use. The
+  widest by the tallest page is held to `MAX_PIXELS` and passed to pdftoppm
+  as `-W` / `-H` with two pixels to spare, so a file the two programs read
+  differently cannot draw more either; a PNG that is not of the expected
+  size is reason `"data"`. This makes `render` need qpdf; `text` does not.
 - **Results by target.** A `Target` with a path moves the result from
   the scratch directory (rename, or copy to a temporary name and rename
   across file systems, keeping qpdf's file mode); its directory is checked
@@ -119,7 +132,7 @@ Not in scope:
   default; `math.MAX_INT` is no deadline for `timeoutMs` and the largest
   cap, `MAX_OUTPUT`, for `maxOutput` (the deck must still bound what it
   reads into memory); `dpi` is checked against 36 to 1200 (an A4 page at 1200 dpi is
-  140 million pixels).
+  139 million pixels).
 
 ## Security
 
@@ -164,6 +177,9 @@ JSON decoder pass through unchanged.
 | password | `MAX_PASSWORD` (1024 bytes) |
 | merge parts / split ranges | `MAX_PARTS` (1000) / 1000 |
 | page range text | 4096 characters |
+| pixels of a rendered page | `MAX_PIXELS` (200 million), the widest by the tallest page of the call |
+| warnings of a result, errors of `check` | `MAX_WARNINGS` (1000), then one entry counting the rest |
+| error output read | the first 4 MiB and the last 64 KiB, whole lines |
 | references or parents followed | 64 |
 | JSON | the `json` decoder's caps (depth 1000, 2 million nodes) |
 
@@ -199,21 +215,24 @@ relative and absolute rotation, AES-256 to a file, no and wrong password,
 user and owner password, decrypt, text and render of an encrypted file,
 AES-128 with restrictions, RC4 refused, linearize, check of a damaged and
 a truncated file, exit 3 as a result, text (plain, layout, a page range,
-past the end), render (all, one page in gray, past the end), the deadline
+past the end), render (all, one page in gray, a last page past the end,
+all past the end, a page of too many pixels), the deadline
 and the cap. A shim in front of the real programs logs every argument
 list of an encrypt, info, check, decrypt, merge, text and render with
-passwords, and the gate asserts that none of the four passwords is in it. On bullseye it checks that qpdf 10.1.0 is refused and runs
-the poppler checks against 20.09.0. It skips without the variable or
+passwords, and the gate asserts that none of the four passwords is in it. On bullseye it checks that qpdf 10.1.0 is refused and `render` with it, and runs
+the text checks against 20.09.0. It skips without the variable or
 Docker.
 
 ## Known limitations
 
 - Poppler's warnings on a successful run are not returned.
 - `info` reads the whole object graph as JSON; a PDF with millions of
-  objects reaches the JSON decoder's node cap (kind `"limit"`).
+  objects reaches the JSON decoder's node cap (kind `"limit"`); `render`
+  does for the objects its pages use.
 - Metadata strings that are not text (`b:` in qpdf's JSON) are left out.
 - The deck finds the program on `PATH` itself; a `PATH` entry that is not
-  absolute is searched from the current directory.
+  absolute is searched from the current directory, as a relative program
+  path is.
 
 ## Dependencies on the interpreter
 

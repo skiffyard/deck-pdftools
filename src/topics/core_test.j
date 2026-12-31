@@ -522,15 +522,15 @@ func testWithQpdfDetectsOnlyWhatIsMissing() {
     def d as string init fakeDir();
     defer fs.removeAll($d);
     def p as Pdftools init fake($d);
-    withQpdf($p);
+    withQpdf($p, time.now());
     testing.assertEqual(len(calls($d)), 0);
     answer($d, "qpdf.version", recorded(QPDF_VERSION_Q12), "", 0);
     $p.qpdfVersion = "";
-    testing.assertEqual(withQpdf($p).qpdfVersion, "12.2.0");
+    testing.assertEqual(withQpdf($p, time.now()).qpdfVersion, "12.2.0");
     testing.assertEqual(len(calls($d)), 1);
     $p.qpdfVersion = "10.1.0";
     try {
-        withQpdf($p);
+        withQpdf($p, time.now());
         missed("10.1.0");
     } catch (e) {
         assertPdftools($e, "version");
@@ -543,14 +543,14 @@ func testWithPopplerRefusesAProgramTurnedOff() {
     def p as Pdftools init fake($d);
     $p.pdftoppm = "";
     try {
-        withPoppler($p, "pdftoppm");
+        withPoppler($p, time.now(), "pdftoppm");
         missed("pdftoppm off");
     } catch (e) {
         assertPdftools($e, "start");
         def err as PdftoolsError init $e;
         testing.assertEqual($err.program, "pdftoppm");
     }
-    withPoppler($p, "pdftotext");
+    withPoppler($p, time.now(), "pdftotext");
 }
 
 # --- running -------------------------------------------------------------------------
@@ -688,7 +688,7 @@ func testNoScratchDirectoryIsReasonStart() {
     os.setEnv("TMPDIR", "/no/such/directory");
     def reason as string init "";
     try {
-        job();
+        job(time.now());
     } catch (e) {
         if ($e.kind == "pdftools") {
             def err as PdftoolsError init $e;
@@ -701,6 +701,139 @@ func testNoScratchDirectoryIsReasonStart() {
         os.unsetEnv("TMPDIR");
     }
     testing.assertEqual($reason, "start");
+}
+
+func testVersionQueriesCountAgainstTheDeadline() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    def p as Pdftools init fake($d);
+    $p.qpdfVersion = "";
+    $p.popplerVersion = "";
+    $p.timeoutMs = 1000;
+    answer($d, "qpdf.version", recorded(QPDF_VERSION_Q12), "", 0);
+    answer($d, "pdftotext.version", "", recorded(PDFTOTEXT_VERSION_P20), 0);
+    answer($d, "pdftoppm.version", "", recorded(PDFTOPPM_VERSION_P20), 0);
+    for (def key in ["qpdf.version", "qpdf.run", "pdftotext.version", "pdftotext.run"]) {
+        fs.writeString($d + "/" + $key + ".sleep", "0.7");
+    }
+    writes($d, "qpdf.run", record(SAMPLE_PDF));
+    writes($d, "pdftotext.run", record(TEXT));
+    def late as int init 0;
+    try {
+        linearize($p, sample($d));
+    } catch (e) {
+        testing.assertEqual($e.kind, "timeout");
+        $late = $late + 1;
+    }
+    try {
+        text($p, sample($d));
+    } catch (e) {
+        testing.assertEqual($e.kind, "timeout");
+        $late = $late + 1;
+    }
+    try {
+        detect($p);
+    } catch (e) {
+        testing.assertEqual($e.kind, "timeout");
+        $late = $late + 1;
+    }
+    testing.assertEqual($late, 3);
+}
+
+func testARelativeProgramRunsFromTheScratchDirectory() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    answer($d, "qpdf.version", recorded(QPDF_VERSION_Q12), "", 0);
+    def p as Pdftools init fake($d);
+    # through the current directory's own name to the root and down again: the
+    # scratch directory has no such neighbour
+    def up as string init "../" + path.base(os.cwd()) + "/";
+    for (def part in strings.split(os.cwd(), "/")) {
+        if ($part != "") {
+            $up = $up + "../";
+        }
+    }
+    $p.qpdf = $up + strings.trimPrefix($d, "/") + "/bin/qpdf";
+    testing.assertEqual(qpdfVersion($p), "12.2.0");
+    def was as string init os.getEnv("PATH");
+    os.setEnv("PATH", $up + strings.trimPrefix($d, "/") + "/bin:" + $was);
+    defer os.setEnv("PATH", $was);
+    $p.qpdf = "qpdf";
+    testing.assertEqual(qpdfVersion($p), "12.2.0");
+}
+
+func testAVersionOfManyDigitsIsRefused() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    def huge as string init "99999999999999999999.0.0";
+    for (def field in ["qpdf", "poppler"]) {
+        def p as Pdftools init fake($d);
+        if ($field == "qpdf") {
+            $p.qpdfVersion = $huge;
+        } else {
+            $p.popplerVersion = $huge;
+        }
+        try {
+            checkPdftools($p);
+            missed($field);
+        } catch (e) {
+            assertPdftools($e, "input");
+        }
+    }
+    try {
+        qpdfVersionOf("qpdf version " + $huge);
+        missed("qpdf");
+    } catch (e) {
+        assertPdftools($e, "data");
+    }
+    try {
+        popplerVersionOf("pdftotext", "pdftotext version " + $huge);
+        missed("pdftotext");
+    } catch (e) {
+        assertPdftools($e, "data");
+    }
+}
+
+func testTooManyOpenProcessesIsKindLimit() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    def held as list of os.Process init [];
+    def kind as string init "";
+    try {
+        while (len($held) < 5000) {
+            $held[] = os.spawn(["true"], os.SpawnOptions{});
+            os.waitBytes($held[len($held) - 1]);
+        }
+    } catch (e) {
+        $kind = $e.kind;
+    }
+    testing.assertEqual($kind, "limit");
+    $kind = "";
+    try {
+        qpdfVersion(fake($d));
+    } catch (e) {
+        $kind = $e.kind;
+    }
+    for (def proc in $held) {
+        os.release($proc);
+    }
+    testing.assertEqual($kind, "limit");
+}
+
+func testLongErrorOutputIsReadInPart() {
+    def d as string init fakeDir();
+    defer fs.removeAll($d);
+    def file as string init $d + "/long.stderr";
+    def line as string init "WARNING: " + strings.replicate("é", 500) + "\n";
+    fs.writeString($file, strings.replicate($line, 6000) + "qpdf: the end\n");
+    def text as string init errorOutput($file);
+    testing.assertTrue(len(encoding.encode("utf-8", $text)) < MAX_ERROR_OUTPUT + ERROR_OUTPUT_END);
+    testing.assertTrue(strings.endsWith($text, "\nqpdf: the end\n"));
+    for (def got in strings.split(strings.trimSuffix($text, "qpdf: the end\n"), "\n")) {
+        testing.assertTrue($got == "" or $got + "\n" == $line);
+    }
+    fs.writeString($file, "short\n");
+    testing.assertEqual(errorOutput($file), "short\n");
 }
 
 func testVersionNumbersCompare() {

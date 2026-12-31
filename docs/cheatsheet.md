@@ -26,11 +26,13 @@ failure is a `PdftoolsError` (kind `"pdftools"`), except a deadline (kind
 | `POPPLER_MIN_VERSION` | `"20.09.0"` | oldest supported poppler |
 | `MAX_PASSWORD` | `1024` | longest password, in bytes |
 | `MAX_PARTS` | `1000` | most parts of a merge |
+| `MAX_WARNINGS` | `1000` | most warnings, or errors of `check`, a call returns; one more entry counts the rest |
 | `JSON_VERSION` | `2` | the qpdf JSON version `info` reads |
 | `METHODS` | `["aes256", "aes128"]` | the methods `encrypt` takes |
 | `DEFAULT_DPI` | `150` | `render`'s default resolution |
 | `MIN_DPI` | `36` | lowest resolution |
 | `MAX_DPI` | `1200` | highest resolution |
+| `MAX_PIXELS` | `200000000` | most pixels `render` draws for a page: the widest by the tallest asked for |
 
 ## The programs
 
@@ -79,7 +81,7 @@ writes the file, left out (`Target{}`) the result comes back in
 |---|---|---|
 | `text(p, input, o?)` | `string` | `pdftotext -enc UTF-8`; pages end with a form feed |
 | `textPages(p, input, o?)` | `list of string` | the text, one string per page |
-| `render(p, input, o?)` | `list of Rendered` | `pdftoppm -png`: the pages as PNG bytes |
+| `render(p, input, o?)` | `list of Rendered` | `pdftoppm -png`: the pages as PNG bytes; qpdf reads their sizes first |
 | `renderFiles(p, input, dir, o?)` | `list of string` | the pages as `page-<n>.png` files in `dir` |
 
 ## Types
