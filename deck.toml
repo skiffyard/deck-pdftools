@@ -1,6 +1,6 @@
 [package]
 name = "@skiffyard/pdftools"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reading and changing existing PDFs through qpdf and poppler: info, check, select, merge, split, rotate, encrypt, decrypt, linearize, text, render"
 license = "LGPL-3.0-only"
 authors = ["mplx <mplx@jennifer-lang.dev>"]
